@@ -66,6 +66,57 @@ Indexes: `(station_id, observed_at DESC)` for the history of a single station,
 Volume: 278 stations x 288 polls a day is roughly 80k rows a day — modest for
 PostgreSQL, and the host keeps its data directory on an external disk.
 
+## Raw snapshots
+
+Before anything is parsed, every poll writes the bytes the feed returned,
+gzipped and untouched, under `RAW_DIR` (default `/mnt/data/valenbisi/raw`, on
+the host's external disk):
+
+```
+station_status/2026/12/17/station_status-20261217T170600Z.json.gz
+station_information/2026/12/17/station_information-20261217T170600Z.json.gz
+```
+
+The database holds the *interpretation* of the feed; this directory holds the
+evidence. The `last_reported` mistake above was only diagnosable because two
+original payloads were available to compare — with raw snapshots, a future
+schema change or parsing bug can be replayed against months of real data
+instead of starting the history over.
+
+| | |
+|---|---|
+| `station_status` | stored every poll — 87 KB of JSON, 3.7 KB gzipped |
+| `station_information` | stored only when its `data` section changes |
+| Volume | ~1 MB a day, ~380 MB a year |
+| Retention | `RAW_RETENTION_DAYS`, default 90 days (`0` keeps everything) |
+
+`station_information` is nearly static, but each response carries a fresh
+`last_updated`, so the raw bytes always differ. The change check therefore
+compares the `data` section while the file stored stays byte-for-byte what the
+feed sent.
+
+## Monitoring
+
+A daily job (`valenbisi-maintenance.timer`, 08:30) does two things: it checks
+that the collector is still producing readings, and it prunes raw snapshots
+past their retention.
+
+The check reads `max(observed_at)` from `station_readings` and raises an alert
+when it is older than `STALE_AFTER_HOURS` (default 3 — that is 36 missed polls,
+so a reboot or one failed run never triggers it), when the table is empty, or
+when the database cannot be reached at all.
+
+Alerts always go to the systemd journal. Set `ALERT_WEBHOOK_URL` to also POST
+them as plain text to ntfy, Gotify, a Slack or Discord webhook, or anything else
+that takes a text body:
+
+```bash
+journalctl -u valenbisi-maintenance.service --since today
+```
+
+There is deliberately no Prometheus and no Grafana: this is one number checked
+once a day on a 4 GB host that already runs a browser-based scraper.
+
 ## Design decisions
 
 The full reasoning, with the rejected alternatives, is in
@@ -83,6 +134,9 @@ The full reasoning, with the rejected alternatives, is in
   systemd rather than from application code.
 - **Credentials only in the environment.** `.env` (mode 600, git-ignored) is
   read by systemd through `EnvironmentFile`; nothing is hardcoded.
+- **Raw before parsed.** The snapshot is written to disk before the insert, so
+  a database outage or a parsing bug costs the interpretation of the data, not
+  the data.
 - **Tolerant parsing.** GBFS v2 and v3 differ in how they express names
   (string vs. list of localized objects) and timestamps (POSIX seconds vs.
   RFC 3339). The collector accepts both, so a feed upgrade does not break it.
@@ -141,6 +195,16 @@ systemctl list-timers valenbisi-collector.timer
 journalctl -u valenbisi-collector.service -f
 ```
 
+Daily freshness check and snapshot pruning:
+
+```bash
+sudo cp deploy/valenbisi-maintenance.* /etc/systemd/system/   # edit YOUR_USER first
+sudo systemctl daemon-reload
+sudo systemctl enable --now valenbisi-maintenance.timer
+
+sudo systemctl start valenbisi-maintenance.service   # run it once, now
+```
+
 ## Check
 
 ```sql
@@ -159,6 +223,7 @@ LIMIT 12;
 
 - [x] Collector and schema
 - [x] Read API over the collected data
+- [x] Raw snapshot archive and a staleness alert
 - [ ] Demand prediction per station and time of day
 - [ ] LLM assistant answering questions about the network
 

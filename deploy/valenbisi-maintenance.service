@@ -1,0 +1,17 @@
+# Copy to /etc/systemd/system/ and replace YOUR_USER.
+# Two short jobs on one daily timer: alert if the collector stopped producing
+# readings, then drop raw snapshots past their retention.
+[Unit]
+Description=Valenbisi daily maintenance (freshness check + raw snapshot pruning)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/valenbisi-ai
+EnvironmentFile=/home/YOUR_USER/valenbisi-ai/.env
+ExecStart=/usr/bin/python3 /home/YOUR_USER/valenbisi-ai/healthcheck.py
+ExecStart=/usr/bin/python3 /home/YOUR_USER/valenbisi-ai/prune_raw.py
+NoNewPrivileges=true
+PrivateTmp=true
