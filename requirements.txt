@@ -1,0 +1,4 @@
+# Installed on the Raspberry Pi from Debian packages:
+#   sudo apt install python3-requests python3-psycopg2
+requests>=2.28
+psycopg2-binary>=2.9

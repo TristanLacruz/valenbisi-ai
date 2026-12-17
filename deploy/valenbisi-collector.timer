@@ -1,0 +1,13 @@
+# Copy to /etc/systemd/system/ and enable with:
+#   sudo systemctl enable --now valenbisi-collector.timer
+[Unit]
+Description=Run the Valenbisi collector every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=valenbisi-collector.service
+
+[Install]
+WantedBy=timers.target

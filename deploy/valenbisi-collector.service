@@ -1,0 +1,14 @@
+# Copy to /etc/systemd/system/ and replace YOUR_USER.
+[Unit]
+Description=Valenbisi GBFS collector (one snapshot per run)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/valenbisi-ai
+EnvironmentFile=/home/YOUR_USER/valenbisi-ai/.env
+ExecStart=/usr/bin/python3 /home/YOUR_USER/valenbisi-ai/collect.py
+NoNewPrivileges=true
+PrivateTmp=true
