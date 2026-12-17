@@ -7,10 +7,15 @@ open and needs no API key.
 
 The script performs a single fetch-and-store cycle and exits; scheduling is
 left to systemd. Configuration comes from the environment (see .env.example).
+
+Each run first writes the bytes of both feeds to the raw snapshot directory
+(see rawstore.py) and only then inserts into PostgreSQL, so the original
+payloads survive a database outage or a parsing mistake.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -19,6 +24,8 @@ from datetime import datetime, timezone
 import psycopg2
 import psycopg2.extras
 import requests
+
+import rawstore
 
 LOG = logging.getLogger("valenbisi")
 
@@ -51,14 +58,20 @@ def parse_timestamp(value) -> datetime | None:
     return None
 
 
-def fetch(session: requests.Session, base_url: str, feed: str) -> dict:
+def canonical(value) -> bytes:
+    """Stable serialization, used to tell two payloads apart by content."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def fetch(session: requests.Session, base_url: str, feed: str) -> tuple[dict, bytes]:
+    """Return the parsed feed and the exact bytes it was parsed from."""
     url = f"{base_url.rstrip('/')}/{feed}.json"
     response = session.get(url, timeout=HTTP_TIMEOUT)
     response.raise_for_status()
     payload = response.json()
     if "data" not in payload:
         raise ValueError(f"{url} returned no 'data' key")
-    return payload
+    return payload, response.content
 
 
 def upsert_stations(cursor, stations: list[dict]) -> int:
@@ -165,8 +178,8 @@ def main() -> int:
     session.headers["User-Agent"] = USER_AGENT
 
     try:
-        information = fetch(session, base_url, "station_information")
-        status = fetch(session, base_url, "station_status")
+        information, information_bytes = fetch(session, base_url, "station_information")
+        status, status_bytes = fetch(session, base_url, "station_status")
     except (requests.RequestException, ValueError) as exc:
         LOG.error("feed unavailable: %s", exc)
         return 1
@@ -176,6 +189,25 @@ def main() -> int:
     # The feed's own publication time identifies the snapshot; fall back to the
     # local clock if it is missing or malformed.
     observed_at = parse_timestamp(status.get("last_updated")) or datetime.now(tz=timezone.utc)
+
+    # Raw first, database second: if the insert fails, the payload is still on
+    # disk and the run can be replayed.
+    raw_ok = True
+    try:
+        root = rawstore.raw_dir()
+        rawstore.write_snapshot(root, "station_status", observed_at, status_bytes)
+        rawstore.write_snapshot(
+            root,
+            "station_information",
+            observed_at,
+            information_bytes,
+            change_key=canonical(information.get("data")),
+        )
+    except OSError as exc:
+        # Not fatal: losing the archive copy is worse than losing nothing, but
+        # it is no reason to drop a reading the database can still take.
+        LOG.error("could not store raw snapshot: %s", exc)
+        raw_ok = False
 
     try:
         with psycopg2.connect(**dsn_params) as connection:
@@ -192,7 +224,9 @@ def main() -> int:
         stations,
         inserted,
     )
-    return 0
+    # A failed archive write is reported through the unit's exit status, so the
+    # run shows up as failed in systemctl and in the journal.
+    return 0 if raw_ok else 1
 
 
 if __name__ == "__main__":

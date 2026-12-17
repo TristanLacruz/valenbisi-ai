@@ -1,0 +1,13 @@
+# Copy to /etc/systemd/system/ and enable with:
+#   sudo systemctl enable --now valenbisi-maintenance.timer
+[Unit]
+Description=Run the Valenbisi daily maintenance job
+
+[Timer]
+OnCalendar=*-*-* 08:30:00
+# Catch up after a reboot or a powered-down night.
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

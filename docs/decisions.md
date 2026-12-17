@@ -160,3 +160,99 @@ the internet. No reverse proxy entry, no port forwarding.
 **Why.** It has no authentication and no rate limiting, and it reads a database
 that shares an engine with another project. Publishing it would require both,
 which is work that buys nothing until there is something to show publicly.
+
+---
+
+## 11. A raw snapshot layer next to the database
+
+**Decision.** Every poll writes the bytes the feed returned, gzipped and
+unmodified, to `RAW_DIR` before anything is parsed or inserted. The database
+schema is unchanged.
+
+**Rejected.** Storing a `jsonb` copy of the payload in PostgreSQL, or trusting
+the parsed tables as the only record.
+
+**Why.** The parsed tables are an *interpretation* of the feed: a choice of
+which fields matter and what they mean. Decision 4 is proof that such a choice
+can be wrong, and it was only diagnosable because two original payloads could be
+compared. With an archive, a parsing fix or a new column can be backfilled
+against months of real traffic; without one, the history restarts from the day
+the bug was found. For a project whose point is to train a model on its own
+data, that history is the asset.
+
+A `jsonb` column was rejected because it would put 87 KB of mostly duplicated
+text per poll into the same tablespace that serves queries, inflating the table,
+its backups and the nightly dump. Files on the external 3.6 TB disk cost
+3.7 KB per snapshot gzipped (~1 MB a day) and are never read by the query path.
+
+**Why raw first, insert second.** The order is the point: if the insert fails,
+the payload is already safe and the run can be replayed. A failed archive write
+is logged and does not block the insert — losing the archive copy is bad, losing
+the reading as well would be worse — but the run then exits non-zero so systemd
+records it as failed.
+
+---
+
+## 12. Snapshot layout: one gzip file per feed per poll, in date directories
+
+**Decision.** `<feed>/<YYYY>/<MM>/<DD>/<feed>-<timestamp>Z.json.gz`, written to a
+temporary name and renamed into place. `station_status` every poll;
+`station_information` only when its `data` section changes.
+
+**Rejected.** One file per day holding appended JSON lines; a single flat
+directory; writing both feeds into one combined envelope.
+
+**Why.** Date directories keep any directory to ~288 entries, which makes both
+listing and "delete everything older than N days" cheap, with no index to
+maintain. One file per response keeps each snapshot exactly what the server
+sent, which an appended or combined format would not: a file that is byte-for-
+byte the HTTP response can be replayed through the same parser as a live fetch.
+The rename makes a killed process impossible to distinguish from one that never
+started, instead of leaving a truncated `.gz`.
+
+`station_information` is nearly static, but every response carries a fresh
+`last_updated`, so its raw bytes always differ and a naive content hash would
+store 288 copies of the same 278 stations each day. The change check hashes the
+`data` section only; the file stored is still the untouched response.
+
+**Retention.** `RAW_RETENTION_DAYS`, default 90, pruned by file name rather than
+mtime — a copy or a restore of the directory rewrites mtime, the name is the
+measurement time. `0` disables pruning. The disk has 3.3 TB free and the archive
+grows by ~380 MB a year, so the cap is hygiene, not necessity: the point is that
+the project does not quietly fill someone else's disk.
+
+---
+
+## 13. Monitoring: one daily check and a log line, not a metrics stack
+
+**Decision.** A daily systemd timer runs two short scripts: `healthcheck.py`
+compares `max(observed_at)` against `STALE_AFTER_HOURS` (default 3) and raises
+an alert if the data is stale, missing, or the database is unreachable;
+`prune_raw.py` then applies the retention above. Alerts go to the journal, and
+to `ALERT_WEBHOOK_URL` as plain text when one is configured.
+
+**Rejected.** Prometheus plus Grafana, or an Alertmanager; and a mail-based
+alert.
+
+**Why.** The entire question being asked is "has a row arrived recently", which
+is one query. Prometheus, an exporter and Grafana would cost several hundred MB
+of RAM on a 4 GB host with 512 MB of swap, to watch a single number — the same
+reasoning as decision 2. Mail was not an option either: the host has no MTA and
+no mail credentials, and installing one to send a yearly alert is more moving
+parts than the alert is worth. The journal is already collected, rotated and
+searchable, so it is the default sink; a webhook is one optional environment
+variable for the day a phone notification is wanted.
+
+**Threshold.** Three hours is 36 missed polls at a five-minute cadence. A
+reboot, a transient feed error or one failed run stays well inside it, so the
+alert means something is actually wrong — an alert that cries wolf is worse than
+no alert, because it trains its reader to ignore it.
+
+**Exit status.** The check exits 0 after alerting. Its exit code reports whether
+the *check* ran, not whether the data is healthy, so a failed unit always means
+the monitoring itself is broken — never a condition it was built to report.
+
+**Why both jobs on one unit.** Two `ExecStart=` lines on one `oneshot` service
+rather than two timers: each script does one thing, and systemd composes them,
+which is one unit to enable and one journal to read on a host where every unit
+is a thing to remember.
