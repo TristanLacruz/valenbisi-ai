@@ -256,3 +256,42 @@ the monitoring itself is broken — never a condition it was built to report.
 rather than two timers: each script does one thing, and systemd composes them,
 which is one unit to enable and one journal to read on a host where every unit
 is a thing to remember.
+
+## 14. Forecast: ship the predictor that won, not the one that sounds better
+
+**Decision.** `GET /stations/{id}/forecast` serves persistence — the station
+will have about as many bikes as it has now — and reports the mean absolute
+error measured for that horizon. The weekly profile is still trained nightly
+and returned alongside as context, but it is not the prediction.
+
+**Rejected.** Serving the weekly profile, or a blend of profile and current
+reading, which is what a portfolio project is expected to show.
+
+**Why.** It loses. On the held-out window the profile's error is 4.1 bikes at
+every horizon against persistence's 0.5 to 2.6, and the blend beats
+persistence only at four hours and only by 3%. A station's level moves more
+between days than within a day, so a median across days starts out wrong,
+while persistence starts from the truth. Shipping the profile anyway would
+have meant publishing a number I had already measured to be worse, and the one
+thing this project cannot afford is a prediction nobody checked.
+
+The caveat is written in the README rather than buried: the history is
+Christmas fortnight, which contains no commuting, and commuting is the signal
+a weekly profile exists for. `evaluate.py` is committed so the same test can
+be re-run in term time, and the decision revisited on numbers.
+
+## 15. Evaluation: split by time, and keep a window nobody has looked at
+
+**Decision.** `evaluate.py` cuts the history into train, validation and test by
+time. The profile is built on train only; the one free parameter is chosen on
+validation; the test window is scored once, at the end.
+
+**Rejected.** A random train/test split, and choosing the parameter on the
+same window used to report the result.
+
+**Why.** A random split over a time series puts 00:05 in train and 00:10 in
+test, which is close to handing the model the answer — the reported error would
+look excellent and mean nothing. Tuning on the reported window is the same
+mistake more slowly: the per-station choice of predictor, for instance, looked
+like a win on validation and did not survive the test window. That negative
+result only exists because the test window was held back.

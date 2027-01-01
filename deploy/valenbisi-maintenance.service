@@ -1,8 +1,10 @@
 # Copy to /etc/systemd/system/ and replace YOUR_USER.
-# Two short jobs on one daily timer: alert if the collector stopped producing
-# readings, then drop raw snapshots past their retention.
+# Three short jobs on one daily timer: alert if the collector stopped
+# producing readings, drop raw snapshots past their retention, then rebuild
+# the weekly profile so it keeps up with the city instead of freezing on the
+# day it was first trained.
 [Unit]
-Description=Valenbisi daily maintenance (freshness check + raw snapshot pruning)
+Description=Valenbisi daily maintenance (freshness check, pruning, model retrain)
 After=network-online.target postgresql.service
 Wants=network-online.target
 
@@ -13,5 +15,6 @@ WorkingDirectory=/home/YOUR_USER/valenbisi-ai
 EnvironmentFile=/home/YOUR_USER/valenbisi-ai/.env
 ExecStart=/usr/bin/python3 /home/YOUR_USER/valenbisi-ai/healthcheck.py
 ExecStart=/usr/bin/python3 /home/YOUR_USER/valenbisi-ai/prune_raw.py
+ExecStart=/usr/bin/python3 /home/YOUR_USER/valenbisi-ai/train.py
 NoNewPrivileges=true
 PrivateTmp=true
