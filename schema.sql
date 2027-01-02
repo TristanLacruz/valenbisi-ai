@@ -45,3 +45,25 @@ CREATE INDEX IF NOT EXISTS station_readings_station_time_idx
 -- Secondary pattern: everything collected in a time window, across stations.
 CREATE INDEX IF NOT EXISTS station_readings_observed_at_idx
     ON station_readings (observed_at DESC);
+
+-- Weekly-profile model for the forecast endpoint, rebuilt by train.py.
+--
+-- One row per station, day type and 30-minute slot of local time. The slot is
+-- computed in Europe/Madrid and not in UTC, because the thing being modelled
+-- is human behaviour (commuting, nightlife), which follows the wall clock
+-- through the daylight-saving change.
+--
+-- day_type is 0 for Monday-Friday and 1 for Saturday-Sunday. Splitting finer,
+-- one profile per weekday, was rejected: with a couple of weeks of history
+-- each (station, weekday, slot) cell would hold two or three samples, which is
+-- noise, not a profile.
+CREATE TABLE IF NOT EXISTS station_profiles (
+    station_id  TEXT     NOT NULL REFERENCES stations (station_id),
+    day_type    SMALLINT NOT NULL CHECK (day_type IN (0, 1)),
+    slot        SMALLINT NOT NULL CHECK (slot BETWEEN 0 AND 47),
+    bikes_median DOUBLE PRECISION NOT NULL,
+    bikes_mean   DOUBLE PRECISION NOT NULL,
+    samples      INTEGER  NOT NULL,
+    trained_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (station_id, day_type, slot)
+);

@@ -23,6 +23,8 @@ from fastapi import FastAPI, HTTPException, Query
 from psycopg2 import pool
 from pydantic import BaseModel
 
+import forecast
+
 app = FastAPI(
     title="Valenbisi AI — read API",
     description="Current state and recent history of the Valenbisi network.",
@@ -70,6 +72,22 @@ class StationState(Station):
     docks_available: Optional[int] = None
     is_renting: Optional[bool] = None
     is_returning: Optional[bool] = None
+
+
+class Forecast(BaseModel):
+    station_id: str
+    name: str
+    horizon_minutes: int
+    target_time: datetime
+    predicted_bikes: Optional[float] = None
+    method: str
+    expected_error_bikes: float
+    measured_on: str
+    current_bikes: Optional[int] = None
+    observed_at: Optional[datetime] = None
+    typical_bikes: Optional[float] = None
+    typical_samples: Optional[int] = None
+    capacity: Optional[int] = None
 
 
 class Reading(BaseModel):
@@ -183,3 +201,63 @@ def get_station_history(
             (station_id, hours, limit),
         )
         return cursor.fetchall()
+
+
+@app.get(
+    "/stations/{station_id}/forecast",
+    response_model=Forecast,
+    summary="How many bikes a station is expected to have",
+)
+def get_station_forecast(
+    station_id: str,
+    minutes: int = Query(60, ge=5, le=1440, description="How far ahead to look, in minutes"),
+) -> dict:
+    """Predict the number of bikes at one station, some minutes from now.
+
+    The prediction is persistence, which is what won the measurement in
+    evaluate.py. The weekly profile is returned next to it as `typical_bikes`
+    so the caller can see whether now is a normal moment for that station, and
+    `expected_error_bikes` is the measured mean absolute error at this horizon,
+    so a number is never handed over without its uncertainty.
+    """
+    target_local = f"(now() + make_interval(mins => %(minutes)s)) AT TIME ZONE '{forecast.LOCAL_TZ}'"
+    with get_cursor() as cursor:
+        cursor.execute(
+            f"""
+            SELECT s.station_id, s.name, s.capacity,
+                   r.bikes_available AS current_bikes,
+                   r.observed_at,
+                   p.bikes_median AS typical_bikes,
+                   p.samples      AS typical_samples,
+                   now() + make_interval(mins => %(minutes)s) AS target_time
+            FROM stations s
+            LEFT JOIN LATERAL (
+                SELECT bikes_available, observed_at
+                FROM station_readings
+                WHERE station_id = s.station_id
+                ORDER BY observed_at DESC
+                LIMIT 1
+            ) r ON TRUE
+            LEFT JOIN station_profiles p
+                   ON p.station_id = s.station_id
+                  AND p.day_type = {forecast.day_type_expr(target_local)}
+                  AND p.slot = {forecast.slot_expr(target_local)}
+            WHERE s.station_id = %(station_id)s
+            """,
+            {"station_id": station_id, "minutes": minutes},
+        )
+        row = cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"unknown station {station_id}")
+
+    prediction = forecast.predict(
+        row["current_bikes"], row["typical_bikes"], row["capacity"]
+    )
+    return {
+        **row,
+        "horizon_minutes": minutes,
+        "predicted_bikes": None if prediction is None else round(prediction, 1),
+        "method": "persistence" if row["current_bikes"] is not None else "weekly_profile",
+        "expected_error_bikes": forecast.expected_error(minutes),
+        "measured_on": forecast.MEASURED_ON,
+    }
